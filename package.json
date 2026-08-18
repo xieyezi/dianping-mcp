@@ -1,0 +1,33 @@
+{
+  "name": "dianping-mcp-server",
+  "version": "0.1.0",
+  "description": "MCP server for searching Dianping with a local authenticated browser session",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "dianping-mcp": "dist/index.js",
+    "dianping-mcp-login": "dist/login.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "dev": "tsx src/index.ts",
+    "login": "tsx src/login.ts",
+    "start": "node dist/index.js",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "cheerio": "1.2.0",
+    "playwright-core": "1.62.1",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "tsx": "^4.20.5",
+    "typescript": "^5.9.2"
+  }
+}
