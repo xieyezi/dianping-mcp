@@ -93,7 +93,7 @@ export function createServer(client: DianpingClient, config: Config): McpServer 
       return {
         content: jsonContent(result),
         structuredContent: JSON.parse(JSON.stringify(result)) as Record<string, unknown>,
-        isError: result.state === "unavailable",
+        isError: result.state !== "ready",
       };
     },
   );
