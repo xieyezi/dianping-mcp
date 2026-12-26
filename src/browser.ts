@@ -70,7 +70,7 @@ function pageState({ isShop, waitForShop, waitForReviews, markers: m }: WaitOpti
   const heading = document.querySelector("h1")?.textContent?.trim() ?? "";
   const hasPrompt = m.verificationPrompt.test(document.body?.firstChild?.nodeValue ?? "")
     || Array.from(document.querySelectorAll(m.notice)).some((node) =>
-      m.verificationPrompt.test(node.textContent ?? "") && !node.closest(m.reviewArea) && !node.querySelector(m.reviewArea));
+      m.verificationPrompt.test(node.textContent ?? "") && !node.closest(m.reviewQuote) && !node.querySelector(m.reviewQuote));
   if (location.hostname === "verify.meituan.com" || location.pathname.includes("spiderindefence")
       || m.verificationTitle.test(document.title) || m.verificationTitle.test(heading)
       || document.querySelector(m.verificationSelector) || hasPrompt) {
@@ -81,8 +81,11 @@ function pageState({ isShop, waitForShop, waitForReviews, markers: m }: WaitOpti
   }
   const fallback: PageSignal = { state: "ready" };
   if (isShop) {
-    const missingReviews = waitForReviews && !Array.from(document.querySelectorAll(m.reviewItems))
-      .some((item) => item.querySelector(m.reviewBody)?.textContent?.trim());
+    const missingReviews = waitForReviews && !Array.from(document.querySelectorAll(m.reviewContent))
+      .some((body) => {
+        const text = body.textContent?.trim();
+        return text && !m.placeholder.test(text);
+      });
     type ShopResponse = { statusCode?: number; data?: Record<string, unknown> };
     const cache = (window as Window & { __xhrCache__?: Record<string, ShopResponse> }).__xhrCache__;
     for (const key of Object.keys(cache ?? {})) {
@@ -104,7 +107,8 @@ function pageState({ isShop, waitForShop, waitForReviews, markers: m }: WaitOpti
       fallback.pendingShop = true;
     }
     const name = document.querySelector(".shop-name")?.textContent?.trim();
-    if ([name, heading].some((value) => value && !m.placeholder.test(value))) return fallback;
+    const desktopName = document.querySelector(m.desktopShop)?.querySelector(m.desktopName)?.textContent?.trim();
+    if ([desktopName, name, heading].some((value) => value && !m.placeholder.test(value))) return fallback;
   } else {
     for (const element of document.querySelectorAll(m.emptyResults)) {
       if (m.emptyMessage.test(element.textContent?.replace(/\s+/g, "") ?? "")) {
@@ -193,9 +197,18 @@ export class BrowserSession {
   }
 
   private async open(page: Page, url: string, reviewLimit = 0): Promise<SessionStatus & PageSignal> {
-    await page.goto(url, { waitUntil: "domcontentloaded" });
+    const response = await page.goto(url, { waitUntil: "domcontentloaded" });
     const isShop = new URL(url).pathname.startsWith("/shop/");
-    const timeout = Math.min(this.config.navigationTimeoutMs || 5_000, 5_000);
+    if (response && response.status() >= 400) {
+      // An error page can contain a perfectly ordinary-looking h1.
+      const gate = await page.evaluate(pageState, { isShop, markers });
+      if (gate && (gate.state === "login_required" || gate.state === "verification_required")) {
+        return { state: gate.state, message: messages[gate.state] };
+      }
+      throw new Error(`大众点评页面返回 HTTP ${response.status()}。`);
+    }
+    const configured = this.config.navigationTimeoutMs || 5_000;
+    const timeout = isShop ? configured : Math.min(configured, 5_000);
     let signal = await this.waitForState(page, { isShop }, timeout);
     // Reviews and a pending XHR can arrive after the heading. Give them one shared deadline.
     const waitForReviews = reviewLimit > 0;

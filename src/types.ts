@@ -48,6 +48,7 @@ export interface PlaceDetails {
   averagePrice?: string;
   scores?: Record<string, string>;
   reviews: Review[];
+  reviewNotice?: string;
   fetchedAt: string;
 }
 

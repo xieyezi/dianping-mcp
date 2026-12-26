@@ -20,16 +20,18 @@ npm start
 
 MCP 客户端使用 stdio 连接，提供三个工具：
 
-- `search_places`：按城市、关键词、页码搜索商户，返回名称、评分、评价数、人均、地址和店铺 URL。
-- `get_place_details`：按店铺 ID 或搜索结果里的 URL 获取店铺信息及精选评论。
-- `check_session`：检查浏览器是否可用、是否需要登录或安全验证。
+- `search_places` 按城市、关键词和页码搜索商户，返回名称、评分、评价数、人均、地址和店铺 URL 等可用字段。
+- `get_place_details` 按店铺 ID 或搜索结果中的 URL 获取店铺信息和页面可读的评论。
+- `check_session` 检查浏览器能否访问搜索页，以及是否需要登录或安全验证。
 
 ## 店铺详情与验证
 
-`get_place_details` 优先从浏览器中的 `window.__xhrCache__` 读取 `shop.bin` 店铺数据，包括页面加载后才写入的内容。处理静态 HTML 时，解析器只解码内嵌的 JSON，不执行脚本。缺少的字段会尝试从 JSON-LD 或页面内容补全。缓存来源由 [Mozzie-my 在上游 PR #1](https://github.com/qianwj/dp-mcp/pull/1) 中提出。
+`get_place_details` 能识别新版桌面页的 `.pc-shopInfo .shopName`，优先读取页面上的完整分店名和综合评分。即使渲染后 `window.__xhrCache__` 已清空，也能从页面和内嵌的 `shop.bin` 数据提取字段。解析器只解码脚本里的 JSON，保留对运行时缓存、JSON-LD 和旧版页面的支持。缓存读取思路来自 [Mozzie-my 的上游 PR #1](https://github.com/qianwj/dp-mcp/pull/1)。
 
 - `rating` 表示店铺综合评分，`scores` 保存口味、环境、服务等分项。缺少综合评分时不会用口味分或单条评论的星级代替。
-- `reviewCount` 是页面提供的评价总数。`reviews` 只包含详情页中可读的评论正文，可能为空。传入 `reviewLimit: 0` 可跳过等待评论加载。
+- `reviewCount` 是评价总数。`reviews` 只包含详情页中能读到的正文。只查店铺信息时传 `reviewLimit: 0`，工具会跳过评论等待，拦截能识别的评论数据请求。
+- 请求评论时，如果页面有评价总数却没有可读正文，或评论请求返回 HTTP 401、403、429，工具会保留店铺信息并在正文为空时给出 `reviewNotice`。遇到访问限制请停止相关请求。空数组本身不能证明店铺没有评价。
+- 详情页会按 `DP_NAVIGATION_TIMEOUT_MS` 等待店铺信息出现。店名出现后，仍在加载的缓存和评论共用最多 1.5 秒的额外等待时间。
 - 遇到登录或安全验证时，请运行 `npm run login` 在本地浏览器中完成操作。`check_session` 返回 `unavailable` 表示未能确认页面就绪。
 
 ## MCP 客户端配置

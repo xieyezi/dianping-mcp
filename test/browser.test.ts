@@ -3,6 +3,7 @@ import test from "node:test";
 import { chromium } from "playwright-core";
 import { BrowserSession, BrowserUnavailableError, findBrowserExecutable, LoginRequiredError, VerificationRequiredError } from "../src/browser.js";
 import { loadConfig } from "../src/config.js";
+import { DianpingClient } from "../src/dianping.js";
 import { parsePlaceDetails, parseSearchResults } from "../src/parser.js";
 
 test("browser navigation with offline fixtures", async (t) => {
@@ -225,6 +226,143 @@ test("browser navigation with offline fixtures", async (t) => {
     </script>`);
     const data = await session.navigate(page, shop, 0);
     assert.equal(parsePlaceDetails(await page.content(), shop, 0, data).address, "新地址");
+  });
+
+  await t.test("recognizes a desktop shop after hydration clears the live cache", async (t) => {
+    const page = await session.newPage();
+    t.after(() => page.close());
+    const limited = new OfflineSession({ ...config, navigationTimeoutMs: 700 });
+    pages.set(shop, `<script>
+      window.__xhrCache__ = {"GET_//mapi.dianping.com/mapi/base/unify/shop.bin":{"statusCode":200,"data":{"name":"小店","branchName":"南桥寺店","address":"一号路"}}};
+      window.__xhrCache__ = {};
+    </script><div class="shop-head shop-head-pc"><div class="pc-shopInfo wx-view">
+      <span class="shopName wx-text">小店(南桥寺店)</span>
+      <div class="component-star"><span class="star-score score-40">4.4</span></div>
+    </div></div><div class="component-review-list-v2"></div>`);
+    const live = await limited.navigate(page, shop, 1);
+    const details = parsePlaceDetails(await page.content(), shop, 1, live);
+    assert.equal(details.name, "小店(南桥寺店)");
+    assert.equal(details.address, "一号路");
+    assert.equal(details.rating, "4.4");
+    assert.deepEqual(details.reviews, []);
+  });
+
+  await t.test("honors the configured shop readiness timeout past five seconds", async (t) => {
+    const page = await session.newPage();
+    t.after(() => page.close());
+    const patient = new OfflineSession({ ...config, navigationTimeoutMs: 8_000 });
+    pages.set(shop, `<div class="pc-shopInfo"><span class="shopName">加载中…</span></div>
+      <script>setTimeout(() => document.querySelector('.shopName').textContent = '慢加载店', 5500)</script>`);
+    await patient.navigate(page, shop, 0);
+    assert.equal(parsePlaceDetails(await page.content(), shop, 0).name, "慢加载店");
+  });
+
+  await t.test("details preserve the shop and report inaccessible review text without retrying", async (t) => {
+    const reviewUrl = "https://mapi.dianping.com/fixture/reviews/list";
+    const requests: string[] = [];
+    await context.route(reviewUrl, (route) => {
+      requests.push(route.request().url());
+      return route.fulfill({ status: 403, body: "" });
+    });
+    t.after(() => context.unroute(reviewUrl));
+    t.mock.method(BrowserSession.prototype, "newPage", () => context.newPage());
+    const client = new DianpingClient({ ...config, navigationTimeoutMs: 700, minimumIntervalMs: 0 });
+    t.after(() => client.close());
+    pages.set(shop, `<div class="pc-shopInfo"><span class="shopName">小店</span><span class="reviews">128条</span></div>
+      <script>fetch('${reviewUrl}').catch(() => {})</script>`);
+    const details = await client.details("G3", 1);
+    assert.equal(details.name, "小店");
+    assert.equal(details.reviewCount, "128条");
+    assert.deepEqual(details.reviews, []);
+    assert.deepEqual(requests, [reviewUrl]);
+    assert.match(details.reviewNotice ?? "", /403/);
+    assert.doesNotMatch(details.reviewNotice ?? "", /https?:/);
+  });
+
+  await t.test("reviewLimit zero skips review data requests but keeps other shop data", async (t) => {
+    const seen: string[] = [];
+    const prefix = "https://www.dianping.com/fixture/";
+    await context.route(`${prefix}**`, (route) => {
+      seen.push(route.request().url());
+      return route.fulfill({ status: 200, body: "{}" });
+    });
+    t.after(() => context.unroute(`${prefix}**`));
+    t.mock.method(BrowserSession.prototype, "newPage", () => context.newPage());
+    const client = new DianpingClient({ ...config, navigationTimeoutMs: 900, minimumIntervalMs: 0 });
+    t.after(() => client.close());
+    pages.set(shop, `<div class="pc-shopInfo"><span class="shopName">加载中…</span></div>
+      <script>Promise.allSettled([
+          fetch('${prefix}review/list'), fetch('${prefix}reviews.bin'), fetch('${prefix}comment/list'),
+          fetch('${prefix}shop?review=1'), fetch('${prefix}shop/storeView'), fetch('${prefix}shop/preview')
+        ])
+        .then(() => document.querySelector('.shopName').textContent = '测试店')</script>`);
+    const details = await client.details("G3", 0);
+    assert.equal(details.name, "测试店");
+    assert.deepEqual(details.reviews, []);
+    assert.equal(details.reviewNotice, undefined);
+    assert.deepEqual(seen.sort(), [`${prefix}shop/preview`, `${prefix}shop/storeView`, `${prefix}shop?review=1`]);
+  });
+
+  await t.test("a positive review count with no readable text is distinguished from zero reviews", async (t) => {
+    t.mock.method(BrowserSession.prototype, "newPage", () => context.newPage());
+    const client = new DianpingClient({ ...config, navigationTimeoutMs: 450, minimumIntervalMs: 0, cacheTtlMs: 0 });
+    t.after(() => client.close());
+    for (const count of ["0条", "30条"]) {
+      pages.set(shop, `<div class="pc-shopInfo"><span class="shopName">小店</span><span class="reviews">${count}</span></div>`);
+      const details = await client.details("G3", 2);
+      assert.deepEqual(details.reviews, []);
+      if (count === "0条") assert.equal(details.reviewNotice, undefined);
+      else assert.match(details.reviewNotice ?? "", /未读到评论正文/);
+    }
+  });
+
+  await t.test("reads marked-up review bodies in a desktop review section after a delay", async (t) => {
+    const page = await session.newPage();
+    t.after(() => page.close());
+    const limited = new OfflineSession({ ...config, navigationTimeoutMs: 800 });
+    pages.set(shop, `<div class="pc-shopInfo"><span class="shopName">分店</span><span class="reviews">12条</span></div>
+      <div class="component-review-list-v2"><p class="review-words">加载中…</p></div>
+      <div class="review-words">无关文字</div>
+      <script>setTimeout(() => document.querySelector('.component-review-list-v2').innerHTML =
+        '<span class="review-words">加载中…</span><div><span class="review-words">好吃</span></div>' +
+        '<div><p itemprop="reviewBody">服务好</p></div>', 150)</script>`);
+    const live = await limited.navigate(page, shop, 2);
+    const html = await page.content();
+    assert.deepEqual(parsePlaceDetails(html, shop, 2, live).reviews.map((r) => r.content), ["好吃", "服务好"]);
+    assert.equal(parsePlaceDetails(html, shop, 1, live).reviews.length, 1);
+    assert.deepEqual(parsePlaceDetails(html, shop, 0, live).reviews, []);
+  });
+
+  await t.test("does not return an HTTP error heading as a desktop shop", async (t) => {
+    const page = await session.newPage();
+    t.after(() => page.close());
+    const limited = new OfflineSession({ ...config, navigationTimeoutMs: 400 });
+    for (const status of [403, 404, 429]) {
+      await page.route(shop, (route) => route.fulfill({
+        status, contentType: "text/html", body: `<h1>HTTP ${status}</h1>`,
+      }), { times: 1 });
+      await assert.rejects(limited.navigate(page, shop), new RegExp(`HTTP ${status}`));
+    }
+    await page.route(shop, (route) => route.fulfill({
+      status: 403, contentType: "text/html", body: '<div id="spiderindefence"></div>',
+    }));
+    await assert.rejects(limited.navigate(page, shop), VerificationRequiredError);
+  });
+
+  await t.test("a desktop review section alert is a gate unless quoted in a review", async (t) => {
+    const page = await session.newPage();
+    t.after(() => page.close());
+    for (const message of [
+      '<div class="component-review-list-v2" role="alert">请完成验证</div>',
+      '<div class="component-review-list-v2"><p role="alert">请完成验证</p></div>',
+    ]) {
+      pages.set(shop, `<h1>访问受限</h1>${message}`);
+      await assert.rejects(session.navigate(page, shop), VerificationRequiredError);
+    }
+    pages.set(shop, `<h1>火锅店</h1><div class="component-review-list-v2">
+      <p class="review-words" role="alert">请完成验证</p></div>`);
+    await session.navigate(page, shop, 1);
+    assert.equal(parsePlaceDetails(await page.content(), shop, 1).reviews[0]?.content, "请完成验证");
   });
 
   await t.test("waits for deferred shop content and parses its visible review", async (t) => {

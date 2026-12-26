@@ -198,16 +198,18 @@ function findBusinessSchema($: CheerioAPI): Record<string, unknown> | undefined 
 
 function parseReviews($: CheerioAPI, limit: number): Review[] {
   const reviews: Review[] = [];
-  $(markers.reviewItems).each((_, element) => {
+  const seen = new Set<object>();
+  $(markers.reviewContent).each((_, element) => {
     if (reviews.length >= limit) {
       return false;
     }
 
-    const item = $(element);
-    const content = clean(item.find(markers.reviewBody).first().text());
-    if (!content) {
-      return;
-    }
+    const body = $(element);
+    const item = body.closest(markers.reviewItems);
+    const key = item[0] ?? element;
+    const content = clean(body.text());
+    if (!content || markers.placeholder.test(content) || seen.has(key) || body.parents(markers.reviewBody).length) return;
+    seen.add(key);
     reviews.push({
       author: clean(item.find(".name, .dper-info a, [itemprop='author']").first().text()),
       rating: clean(item.find("[class*='rank-stars'], [itemprop='reviewRating']").first().attr("title")),
@@ -288,14 +290,20 @@ export function parsePlaceDetails(
   const shop = liveShop ?? cachedShopBin($) ?? {};
   const schema = findBusinessSchema($);
   const heading = $("h1").first().text().trim();
-  const name = shopName(shop.name) ?? shopName(schema?.name)
+  const desktop = $(markers.desktopShop).first();
+  const desktopText = (selector: string) => {
+    const value = clean(desktop.find(selector).first().text());
+    return value && !markers.placeholder.test(value) ? value : undefined;
+  };
+  // The desktop heading includes the branch, while shop.bin may only name the chain.
+  const name = desktopText(markers.desktopName) ?? shopName(shop.name) ?? shopName(schema?.name)
     ?? shopName($(".shop-name").first().text()) ?? shopName(heading);
   const first = $("body").contents().first();
   const hasPrompt = (first[0]?.type === "text" && markers.verificationPrompt.test(first.text()))
     || $(markers.notice).toArray().some((node) => {
       const notice = $(node);
       return markers.verificationPrompt.test(notice.text())
-        && !notice.closest(markers.reviewArea).length && !notice.find(markers.reviewArea).length;
+        && !notice.closest(markers.reviewQuote).length && !notice.find(markers.reviewQuote).length;
     });
   // Ignore unrelated verification links in scripts and reviews.
   const redirect = !name && /\blocation\s*(?:\.\s*(?:href\s*=|(?:assign|replace)\s*\()|=)\s*["'](?:https?:)?\/\/verify\.meituan\.com(?:\/|["'])/i.test(html);
@@ -312,10 +320,13 @@ export function parsePlaceDetails(
   const phones = Array.isArray(shop.phoneNos) ? shop.phoneNos.map(clean).filter(Boolean).join(" / ") : undefined;
   const price = clean(shop.avgPrice);
   const scoreValues = $(".comment_score .item, .brief-info .item").toArray().map((node) => $(node).text());
+  const desktopScores = desktopText(".scoreText");
+  if (desktopScores) scoreValues.push(...desktopScores.split(/\s+(?=[^\s:：]+[:：])/));
   if (Array.isArray(shop.scoreTextList)) scoreValues.push(...shop.scoreTextList);
   const scores = parseScores(scoreValues);
-  const rating = overallRating(shop.scoreText) ?? overallRating(scores?.综合评分) ?? overallRating(aggregate?.ratingValue)
-    ?? clean($("[class*='rank-stars']").filter((_, el) => !$(el).closest(markers.reviewItems).length).first().attr("title"));
+  const rating = overallRating(desktopText(".component-star .star-score"))
+    ?? overallRating(shop.scoreText) ?? overallRating(scores?.综合评分) ?? overallRating(aggregate?.ratingValue)
+    ?? clean($("[class*='rank-stars']").filter((_, el) => !$(el).closest(markers.reviewArea).length).first().attr("title"));
 
   return {
     id: shopIdFromUrl(sourceUrl),
@@ -323,16 +334,19 @@ export function parsePlaceDetails(
     url: sourceUrl,
     imageUrl: absoluteUrl(clean(shop.defaultPic)) ?? absoluteUrl(clean(schemaImage))
       ?? absoluteUrl($(".photos-container img, .shop-img img").first().attr("src")),
-    category: clean(shop.categoryName) ?? clean($(".breadcrumb a").last().text()),
-    address: clean(shop.address) ?? schemaAddress(schema?.address)
+    category: clean(shop.categoryName) ?? desktopText(".category") ?? clean($(".breadcrumb a").last().text()),
+    address: clean(shop.address) ?? desktopText(".addressText") ?? schemaAddress(schema?.address)
       ?? clean($(".expand-info.address .item, .shop-addr, [itemprop='street-address']").first().text()),
     phone: clean(phones) ?? clean(schema?.telephone)
       ?? clean($(".expand-info.tel .item, .shopinfor .tel, [itemprop='telephone']").first().text()),
-    openingHours: businessHours(shop) ?? clean($(".business-info .info-name:contains('营业时间')").parent().text())
+    openingHours: businessHours(shop) ?? desktopText(".biz-time")
+      ?? clean($(".business-info .info-name:contains('营业时间')").parent().text())
       ?? clean($("[itemprop='openingHours']").first().text()),
     rating,
-    reviewCount: clean(shop.voteTotal) ?? clean(aggregate?.reviewCount) ?? clean($("#reviewCount, .review-count").first().text()),
-    averagePrice: clean(shop.priceText) ?? (price ? `¥${price}/人` : clean($("#avgPriceTitle, .average").first().text())),
+    reviewCount: clean(shop.voteTotal) ?? desktopText(".reviews") ?? clean(aggregate?.reviewCount)
+      ?? clean($("#reviewCount, .review-count").first().text()),
+    averagePrice: clean(shop.priceText) ?? desktopText(".price")
+      ?? (price ? `¥${price}/人` : clean($("#avgPriceTitle, .average").first().text())),
     scores,
     reviews: parseReviews($, reviewLimit),
     fetchedAt: new Date().toISOString(),

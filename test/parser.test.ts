@@ -235,3 +235,46 @@ test("does not substitute recommended shops for an explicitly empty search", () 
     <script type="application/ld+json">{"@type":"Restaurant","name":"推荐店","url":"/shop/G1"}</script>`;
   assert.deepEqual(parseSearchResults(html, 10), []);
 });
+
+test("reads desktop fields within the shop header when no cache survives", () => {
+  const html = `<aside><span class="shopName">附近推荐</span><span class="star-score">5.0</span></aside>
+    <div class="pc-shopInfo wx-view"><span class="shopName wx-text">小店(总店)</span>
+      <div class="component-star"><span class="star-score score-40">4.4</span></div>
+      <span class="reviews">128条</span><span class="price">¥79/人</span>
+      <span class="category">重庆火锅</span><span class="scoreText">口味:4.4 环境：4.3 服务:4.6</span>
+      <span class="biz-time">10:00-次日01:00</span><span class="addressText">一号路</span>
+    </div><div class="component-review-list-v2"></div>`;
+  const details = parsePlaceDetails(html, shopUrl, 3);
+  assert.equal(details.name, "小店(总店)");
+  assert.equal(details.rating, "4.4");
+  assert.equal(details.averagePrice, "¥79/人");
+  assert.equal(details.reviewCount, "128条");
+  assert.equal(details.category, "重庆火锅");
+  assert.equal(details.openingHours, "10:00-次日01:00");
+  assert.equal(details.address, "一号路");
+  assert.deepEqual(details.scores, { 口味: "4.4", 环境: "4.3", 服务: "4.6" });
+  assert.deepEqual(details.reviews, []);
+  assert.throws(() => parsePlaceDetails(`<aside class="shopName">推荐商户</aside>`, shopUrl, 0), /未找到店铺/);
+});
+
+test("detects an alert in the desktop review section without treating a quote as a gate", () => {
+  const alert = '<div class="component-review-list-v2" role="alert">请完成验证</div>';
+  assert.throws(() => parsePlaceDetails(`<h1>访问受限</h1>${alert}`, shopUrl, 1), /安全验证/);
+  const quote = `<h1>火锅店</h1><div class="component-review-list-v2">
+    <p class="review-words" role="alert">请完成验证</p><span class="rank-stars" title="五星"></span></div>`;
+  const details = parsePlaceDetails(quote, shopUrl, 1);
+  assert.equal(details.reviews[0]?.content, "请完成验证");
+  assert.equal(details.rating, undefined);
+});
+
+test("desktop placeholders do not override valid fallbacks", () => {
+  const html = `<script type="application/ld+json">{"@type":"Restaurant","name":"小店",
+    "address":"一号路","aggregateRating":{"reviewCount":88}}</script>
+    <div class="pc-shopInfo"><span class="shopName">小店</span>
+      <span class="reviews">加载中…</span><span class="price">加载中…</span>
+      <span class="addressText">请稍候</span><span class="biz-time">Loading...</span>
+      <span class="category">正在加载</span></div>`;
+  const details = parsePlaceDetails(html, shopUrl, 0, { name: "小店", avgPrice: 68 });
+  assert.deepEqual([details.reviewCount, details.averagePrice, details.address, details.openingHours, details.category],
+    ["88", "¥68/人", "一号路", undefined, undefined]);
+});

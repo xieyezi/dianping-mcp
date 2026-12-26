@@ -60,10 +60,10 @@ export function createServer(client: DianpingClient, config: Config): McpServer 
     "get_place_details",
     {
       title: "读取大众点评店铺详情",
-      description: "根据搜索结果中的店铺 ID 或 URL 读取地址、电话、营业时间、评分及精选评论。",
+      description: "按店铺 ID 或 URL 读取地址、电话、营业时间、评分和页面可读的评论。reviewCount 为评价总数，reviews 仅包含读到的正文。",
       inputSchema: {
         shop: z.string().trim().min(1).max(500).describe("大众点评店铺 ID 或 /shop/ 店铺 URL"),
-        reviewLimit: z.number().int().min(0).max(10).default(5).describe("最多返回的评论数"),
+        reviewLimit: z.number().int().min(0).max(10).default(5).describe("最多返回的评论数。只查店铺信息时传 0，正文不可用时留意 reviewNotice"),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },

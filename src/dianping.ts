@@ -9,6 +9,11 @@ interface CacheEntry<T> {
   value: T;
 }
 
+function isReviewEndpoint(url: URL): boolean {
+  return /^(?:www|m|mapi)\.dianping\.com$/.test(url.hostname)
+    && /(?:\/(?:review|comment)|Review|Comment)s?(?:[Ll]ist)?(?=[./]|$)/.test(url.pathname);
+}
+
 function normalizeShopUrl(value: string): string {
   const trimmed = value.trim();
   if (/^[A-Za-z0-9_-]+$/.test(trimmed)) {
@@ -109,8 +114,29 @@ export class DianpingClient {
     await this.throttle();
     const browserPage = await this.browser.newPage();
     try {
+      let reviewStatus: number | undefined;
+      if (reviewLimit === 0) {
+        // Skip optional review data only. Leave navigation, scripts and shop requests intact.
+        await browserPage.route(isReviewEndpoint, (route) =>
+          ["xhr", "fetch"].includes(route.request().resourceType()) ? route.abort() : route.fallback());
+      } else {
+        browserPage.on("response", (response) => {
+          if ([401, 403, 429].includes(response.status())
+              && ["xhr", "fetch"].includes(response.request().resourceType())
+              && isReviewEndpoint(new URL(response.url()))) {
+            reviewStatus ??= response.status();
+          }
+        });
+      }
       const shop = await this.browser.navigate(browserPage, sourceUrl, reviewLimit);
       const details = parsePlaceDetails(await browserPage.content(), sourceUrl, reviewLimit, shop);
+      if (reviewLimit > 0 && !details.reviews.length) {
+        if (reviewStatus) {
+          details.reviewNotice = `大众点评评论请求返回 HTTP ${reviewStatus}，未读到评论正文。`;
+        } else if (/[1-9]/.test(details.reviewCount ?? "")) {
+          details.reviewNotice = "详情页显示了评价总数，但未读到评论正文。";
+        }
+      }
       return this.remember(cacheKey, details);
     } finally {
       await browserPage.close().catch(() => undefined);
