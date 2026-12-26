@@ -54,3 +54,184 @@ test("restricts details to Dianping shop URLs", () => {
   assert.equal(shopIdFromUrl("https://www.dianping.com/shop/G123"), "G123");
   assert.throws(() => normalizeShopUrl("https://example.com/shop/G123"), /只允许访问/);
 });
+
+test("parses detail info from the embedded shop.bin XHR cache", () => {
+  const html = `
+    <script>
+    window.__xhrCache__ = {
+      "GET_//m.dianping.com/wxmapi/shop/shopinfo?{x#&}":{"statusCode":200,"data":{"code":200}},
+      "GET_//mapi.dianping.com/mapi/base/unify/shop.bin?{x#&}":{"statusCode":200,"data":{
+        "name":"桂园餐厅",
+        "categoryName":"天津菜",
+        "address":"成都道62号（张自忠旧宅旁）",
+        "phoneNos":["81******","23******"],
+        "avgPrice":92,
+        "priceText":"¥92/人",
+        "voteTotal":"32174条",
+        "scoreText":"口味:4.5 环境:4.6 服务:4.5 ",
+        "scoreTextList":["口味:4.5","环境:4.6","服务:4.5"],
+        "bizStatusTime":{"bizTime":"11:00-14:00, 17:00-21:00","bizStatus":"营业中"},
+        "defaultPic":"//img.example/a.jpg"
+      }}
+    };
+    </script>`;
+  const result = parsePlaceDetails(html, "https://www.dianping.com/shop/G3", 5);
+  assert.equal(result.name, "桂园餐厅");
+  assert.equal(result.address, "成都道62号（张自忠旧宅旁）");
+  assert.equal(result.phone, "81****** / 23******");
+  assert.equal(result.openingHours, "11:00-14:00, 17:00-21:00");
+  assert.equal(result.reviewCount, "32174条");
+  assert.equal(result.averagePrice, "¥92/人");
+  assert.deepEqual(result.scores, { 口味: "4.5", 环境: "4.6", 服务: "4.5" });
+});
+
+test("reports security verification pages instead of a generic parse error", () => {
+  const html = `<html><head><title>验证中心</title></head><body>安全验证</body></html>`;
+  assert.throws(() => parsePlaceDetails(html, "https://www.dianping.com/shop/G3", 5), /安全验证/);
+});
+
+const shopUrl = "https://www.dianping.com/shop/G3";
+function shopScript(data: unknown): string {
+  const key = "GET_//mapi.dianping.com/mapi/base/unify/shop.bin?{}";
+  return `<script>window.__xhrCache__ = ${JSON.stringify({ [key]: { statusCode: 200, data } })};</script>`;
+}
+
+test("keeps the overall rating separate from category scores and reviewer stars", () => {
+  const html = shopScript({ name: "小店", scoreText: "口味:4.9 环境:4.5", scoreTextList: ["口味:4.9"] }) +
+    `<div itemprop="review"><i class="rank-stars" title="五星"></i><p itemprop="reviewBody">好吃</p></div>`;
+  const result = parsePlaceDetails(html, shopUrl, 1);
+  assert.equal(result.rating, undefined);
+  assert.equal(result.scores?.口味, "4.9");
+  assert.equal(result.reviews[0].rating, "五星");
+  assert.equal(parsePlaceDetails(html, shopUrl, 0).reviews.length, 0);
+});
+
+test("combines partial cache entries with JSON-LD and visible shop fields", () => {
+  const html = shopScript({ name: "新店名", phoneNos: [], voteTotal: 0, avgPrice: 68, scoreTextList: ["口味:4.8"] }) + `
+    <script type="application/ld+json">{"@type":"Restaurant","name":"旧店名","telephone":"1234",
+      "aggregateRating":{"ratingValue":4.3,"reviewCount":43}}</script>
+    <span class="shop-addr">一号路</span>`;
+  const result = parsePlaceDetails(html, shopUrl, 1);
+  assert.equal(result.name, "新店名");
+  assert.equal(result.rating, "4.3");
+  assert.equal(result.reviewCount, "0");
+  assert.equal(result.averagePrice, "¥68/人");
+  assert.equal(result.phone, "1234");
+  assert.equal(result.address, "一号路");
+  assert.equal(parsePlaceDetails(shopScript({ name: "小店", scoreText: "4.7" }), shopUrl, 0).rating, "4.7");
+});
+
+test("uses business hours or a labeled entry regardless of the position of other extras", () => {
+  const shopExtraInfo = { shopExtraInfos: [{ title: "停车", value: "免费" }, { title: "营业时间", value: "全天" }] };
+  const data = { name: "小店", shopExtraInfo };
+  assert.equal(parsePlaceDetails(shopScript(data), shopUrl, 0).openingHours, "全天");
+  const html = shopScript({ ...data, bizStatusTime: { bizTime: "09:00-20:00" } });
+  assert.equal(parsePlaceDetails(html, shopUrl, 0).openingHours, "09:00-20:00");
+});
+
+test("accepts spaced assignments, escaped braces and adjacent statements without executing scripts", () => {
+  const name = '一家"}; \\{店';
+  const script = shopScript({ name }).replace("window.__xhrCache__ = ", "window.__xhrCache__=\n")
+    .replace("</script>", "throw new Error('page script');</script>");
+  const html = `<script>window.__xhrCache__ = {bad};</script>${script}`;
+  assert.equal(parsePlaceDetails(html, shopUrl, 0).name, name);
+});
+
+test("ignores unrelated endpoints, failed responses, malformed cache data and missing names", () => {
+  const fallback = `<h1 class="shop-name">正常店铺</h1><span class="shop-addr">一号路</span>`;
+  for (const script of [
+    shopScript({ name: "无关商铺" }).replace("shop.bin?", "shop.bin.backup?"),
+    shopScript({ name: "失败响应" }).replace('"statusCode":200', '"statusCode":500'),
+    shopScript([]),
+    shopScript({ name: 0 }),
+    `<script type="application/ld+json">{"@type":"Restaurant","name":0}</script>`,
+    `<script>window.__xhrCache__ = {bad};</script>`,
+  ]) {
+    const result = parsePlaceDetails(script + fallback, shopUrl, 0);
+    assert.equal(result.name, "正常店铺");
+    assert.equal(result.address, "一号路");
+  }
+  assert.throws(() => parsePlaceDetails(shopScript({ priceText: "¥68/人" }), shopUrl, 0), /未找到店铺/);
+});
+
+test("distinguishes verification pages from references inside normal shop content", () => {
+  const normal = shopScript({ name: "小店" }) + `<script>const link = "https://verify.meituan.com/";</script>
+    <p itemprop="review"><span itemprop="reviewBody">停车场有验证中心</span></p>`;
+  assert.equal(parsePlaceDetails(normal, shopUrl, 1).name, "小店");
+  for (const html of [
+    `<h1>安全验证</h1>`,
+    `<div id="spiderindefence"></div>`,
+    `<iframe src="https://verify.meituan.com/check"></iframe>`,
+    `<script>location.href="https://verify.meituan.com/check";</script>`,
+    `<h1>加载中…</h1><script>location.href="https://verify.meituan.com/check";</script>`,
+  ]) {
+    assert.throws(() => parsePlaceDetails(html, shopUrl, 1), /安全验证/);
+  }
+});
+
+test("rejects placeholders and preserves legacy headings with a shop name", () => {
+  assert.throws(() => parsePlaceDetails("<h1>加载中…</h1>", shopUrl, 0), /未找到店铺/);
+  assert.equal(parsePlaceDetails("<h1>人气店</h1>", shopUrl, 0).name, "人气店");
+  const mixed = `<h1>人气店</h1><span class="shop-name">加载中…</span>`;
+  assert.equal(parsePlaceDetails(mixed, shopUrl, 0).name, "人气店");
+});
+
+test("filters placeholder names before applying search limits", () => {
+  const html = `<ul class="shop-list">
+    <li><a href="/shop/G1"><h4>加载中...</h4></a></li>
+    <li><a href="/shop/G2"><h4>火锅店</h4></a></li></ul>`;
+  assert.equal(parseSearchResults(html, 1)[0]?.name, "火锅店");
+  const jsonLd = `<script type="application/ld+json">[
+    {"@type":"Restaurant","name":"加载中","url":"/shop/G1"},
+    {"@type":"Restaurant","name":"火锅店","url":"/shop/G2"}]</script>`;
+  assert.equal(parseSearchResults(jsonLd, 1)[0]?.name, "火锅店");
+  assert.equal(parsePlaceDetails(jsonLd, shopUrl, 0).name, "火锅店");
+});
+
+test("prefers a named shop.bin entry while preserving partial data as a fallback", () => {
+  const key = "GET_//mapi.dianping.com/mapi/base/unify/shop.bin";
+  const html = `<script>window.__xhrCache__ = ${JSON.stringify({
+    [`${key}?a`]: { data: {} },
+    [`${key}?b`]: { data: { name: "加载中", address: "旧地址" } },
+    [`${key}?c`]: { data: { name: "真实店铺", address: "新地址" } },
+  })};</script>`;
+  assert.equal(parsePlaceDetails(html, shopUrl, 0).address, "新地址");
+  const partial = shopScript({ address: "新地址" }) + "<h1>真实店铺</h1>";
+  assert.equal(parsePlaceDetails(partial, shopUrl, 0).address, "新地址");
+});
+
+test("keeps ratings inside direct review-list children out of the shop score", () => {
+  const html = `<h1>火锅店</h1><ul class="review-list"><li>
+    <i class="rank-stars" title="五星"></i><p class="review-words">好吃</p></li></ul>`;
+  const result = parsePlaceDetails(html, shopUrl, 1);
+  assert.equal(result.rating, undefined);
+  assert.equal(result.reviews[0]?.rating, "五星");
+});
+
+test("recognizes a verification prompt under an access restriction heading", () => {
+  const restricted = `<h1>访问受限</h1><p>请完成验证</p>`;
+  assert.throws(() => parsePlaceDetails(restricted, shopUrl, 0), /安全验证/);
+  const review = `<h1>火锅店</h1><div itemprop="review"><p itemprop="reviewBody">请完成验证后停车</p></div>`;
+  assert.equal(parsePlaceDetails(review, shopUrl, 1).name, "火锅店");
+});
+
+test("checks every verification notice outside reviews", () => {
+  const html = `<p>系统提示</p><h1>访问受限</h1><p>请完成验证</p>`;
+  assert.throws(() => parsePlaceDetails(html, shopUrl, 0), /安全验证/);
+});
+
+test("treats verification wording inside a review as review text", () => {
+  for (const list of [
+    `<div itemprop="review"><p itemprop="reviewBody">请完成验证</p></div>`,
+    `<div class="reviews-items"><ul><li><p class="review-words">请完成验证</p></li></ul></div>`,
+  ]) {
+    const result = parsePlaceDetails(`<h1>火锅店</h1>${list}`, shopUrl, 1);
+    assert.equal(result.reviews[0]?.content, "请完成验证");
+  }
+});
+
+test("does not substitute recommended shops for an explicitly empty search", () => {
+  const html = `<div class="no-result">没有找到\n相关商户</div>
+    <script type="application/ld+json">{"@type":"Restaurant","name":"推荐店","url":"/shop/G1"}</script>`;
+  assert.deepEqual(parseSearchResults(html, 10), []);
+});

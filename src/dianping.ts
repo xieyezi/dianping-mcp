@@ -109,8 +109,9 @@ export class DianpingClient {
     await this.throttle();
     const browserPage = await this.browser.newPage();
     try {
-      await this.browser.navigate(browserPage, sourceUrl);
-      return this.remember(cacheKey, parsePlaceDetails(await browserPage.content(), sourceUrl, reviewLimit));
+      const shop = await this.browser.navigate(browserPage, sourceUrl, reviewLimit);
+      const details = parsePlaceDetails(await browserPage.content(), sourceUrl, reviewLimit, shop);
+      return this.remember(cacheKey, details);
     } finally {
       await browserPage.close().catch(() => undefined);
     }

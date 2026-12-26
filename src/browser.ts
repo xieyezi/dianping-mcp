@@ -1,15 +1,16 @@
 import { existsSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
-import { chromium, type BrowserContext, type Page } from "playwright-core";
+import { chromium, errors, type BrowserContext, type Page } from "playwright-core";
 import type { Config } from "./config.js";
+import { markers, verificationMessage, VerificationRequiredError } from "./page-state.js";
 import type { SessionStatus } from "./types.js";
 
 const SESSION_CHECK_URL = "https://www.dianping.com/search/keyword/1/0_%E7%81%AB%E9%94%85";
 
 export class BrowserUnavailableError extends Error {}
 export class LoginRequiredError extends Error {}
-export class VerificationRequiredError extends Error {}
+export { VerificationRequiredError };
 
 function browserCandidates(): string[] {
   if (platform() === "darwin") {
@@ -54,28 +55,94 @@ export function findBrowserExecutable(configuredPath?: string): string {
   return detected;
 }
 
-function pageStatus(url: string, title: string, bodyText: string): SessionStatus {
-  if (url.includes("verify.meituan.com") || title.includes("验证中心") || bodyText.includes("完成验证")) {
-    return {
-      state: "verification_required",
-      message: "大众点评要求完成安全验证。请运行登录命令，在浏览器中完成验证后重试。",
-      currentUrl: url,
-    };
-  }
+const messages = {
+  login_required: "大众点评会话尚未登录或已失效。请运行登录命令后重试。",
+  verification_required: verificationMessage,
+  ready: "浏览器会话可以访问大众点评。",
+  unavailable: "未能确认大众点评页面已就绪，请检查网络或页面状态。",
+};
 
-  if (url.includes("login.dianping.com") || url.includes("mlogin.dianping.com")) {
-    return {
-      state: "login_required",
-      message: "大众点评会话尚未登录或已失效。请运行登录命令后重试。",
-      currentUrl: url,
-    };
-  }
+type PageSignal = { state: SessionStatus["state"]; shop?: Record<string, unknown>; pendingShop?: boolean };
+type WaitOptions = { isShop: boolean; waitForShop?: boolean; waitForReviews?: boolean };
 
-  return {
-    state: "ready",
-    message: "浏览器会话可以访问大众点评。",
-    currentUrl: url,
-  };
+// Playwright runs this function in the page, so it can only use its arguments and DOM globals.
+function pageState({ isShop, waitForShop, waitForReviews, markers: m }: WaitOptions & { markers: typeof markers }): PageSignal | false {
+  const heading = document.querySelector("h1")?.textContent?.trim() ?? "";
+  const hasPrompt = m.verificationPrompt.test(document.body?.firstChild?.nodeValue ?? "")
+    || Array.from(document.querySelectorAll(m.notice)).some((node) =>
+      m.verificationPrompt.test(node.textContent ?? "") && !node.closest(m.reviewArea) && !node.querySelector(m.reviewArea));
+  if (location.hostname === "verify.meituan.com" || location.pathname.includes("spiderindefence")
+      || m.verificationTitle.test(document.title) || m.verificationTitle.test(heading)
+      || document.querySelector(m.verificationSelector) || hasPrompt) {
+    return { state: "verification_required" };
+  }
+  if (["login.dianping.com", "mlogin.dianping.com", "account.dianping.com"].includes(location.hostname)) {
+    return { state: "login_required" };
+  }
+  const fallback: PageSignal = { state: "ready" };
+  if (isShop) {
+    const missingReviews = waitForReviews && !Array.from(document.querySelectorAll(m.reviewItems))
+      .some((item) => item.querySelector(m.reviewBody)?.textContent?.trim());
+    type ShopResponse = { statusCode?: number; data?: Record<string, unknown> };
+    const cache = (window as Window & { __xhrCache__?: Record<string, ShopResponse> }).__xhrCache__;
+    for (const key of Object.keys(cache ?? {})) {
+      if (!m.shopCacheKey.test(key)) continue;
+      const response = cache?.[key];
+      if (response?.statusCode != null && response.statusCode !== 200) continue;
+      const shop = response?.data;
+      const name = typeof shop?.name === "string" ? shop.name.trim() : "";
+      // In-memory updates are not preserved by page.content().
+      if (name && !m.placeholder.test(name)) {
+        if (missingReviews && !/^0(?:条)?$/.test(String(shop?.voteTotal))) return false;
+        return { state: "ready", shop };
+      }
+      if (shop && typeof shop === "object" && !Array.isArray(shop) && Object.keys(shop).length) fallback.shop ??= shop;
+    }
+    if (waitForShop || missingReviews) return false;
+    // A script can announce a deferred cache before the object exists.
+    if (cache || Array.from(document.scripts).some((script) => script.textContent?.includes("__xhrCache__"))) {
+      fallback.pendingShop = true;
+    }
+    const name = document.querySelector(".shop-name")?.textContent?.trim();
+    if ([name, heading].some((value) => value && !m.placeholder.test(value))) return fallback;
+  } else {
+    for (const element of document.querySelectorAll(m.emptyResults)) {
+      if (m.emptyMessage.test(element.textContent?.replace(/\s+/g, "") ?? "")) {
+        return { state: "ready" };
+      }
+    }
+    for (const item of document.querySelectorAll(m.searchItems)) {
+      const name = item.querySelector(m.searchName)?.textContent?.trim();
+      if (name && !m.placeholder.test(name) && item.querySelector(m.searchLink)?.getAttribute("href")) {
+        return { state: "ready" };
+      }
+    }
+  }
+  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+    const pending: unknown[] = [];
+    try {
+      pending.push(JSON.parse(script.textContent ?? ""));
+    } catch {
+      continue;
+    }
+    while (pending.length) {
+      const entry = pending.pop();
+      if (Array.isArray(entry)) {
+        pending.push(...entry);
+        continue;
+      }
+      if (!entry || typeof entry !== "object") continue;
+      const item = entry as Record<string, unknown>;
+      const type = item["@type"];
+      const name = typeof item.name === "string" ? item.name.trim() : "";
+      if (name && !m.placeholder.test(name) && (isShop || (typeof item.url === "string" && item.url.trim()))
+          && (Array.isArray(type) ? type : [type]).some((value) => m.businessTypes.includes(value))) {
+        return fallback;
+      }
+      pending.push(item["@graph"], item.itemListElement, item.item);
+    }
+  }
+  return false;
 }
 
 export class BrowserSession {
@@ -108,25 +175,57 @@ export class BrowserSession {
     return page;
   }
 
-  async navigate(page: Page, url: string): Promise<void> {
+  private async waitForState(page: Page, options: WaitOptions, timeout: number): Promise<PageSignal> {
+    const args = { ...options, markers };
+    const handle = await page.waitForFunction(pageState, args, { polling: 100, timeout }).catch((error: unknown) => {
+      if (!(error instanceof errors.TimeoutError)) throw error;
+      return undefined;
+    });
+    if (!handle) {
+      // Optional data can be missing. Recheck redirects before accepting a fallback.
+      return (await page.evaluate(pageState, { isShop: options.isShop, markers })) || { state: "unavailable" };
+    }
+    try {
+      return (await handle.jsonValue()) || { state: "unavailable" };
+    } finally {
+      await handle.dispose();
+    }
+  }
+
+  private async open(page: Page, url: string, reviewLimit = 0): Promise<SessionStatus & PageSignal> {
     await page.goto(url, { waitUntil: "domcontentloaded" });
-    await page.waitForLoadState("networkidle", { timeout: 8_000 }).catch(() => undefined);
-    await page.waitForSelector("#shop-all-list li, .shop-name, h1", { timeout: 5_000 }).catch(() => undefined);
-    const status = await this.statusForPage(page);
+    const isShop = new URL(url).pathname.startsWith("/shop/");
+    const timeout = Math.min(this.config.navigationTimeoutMs || 5_000, 5_000);
+    let signal = await this.waitForState(page, { isShop }, timeout);
+    // Reviews and a pending XHR can arrive after the heading. Give them one shared deadline.
+    const waitForReviews = reviewLimit > 0;
+    if (isShop && signal.state === "ready" && (signal.pendingShop || waitForReviews)) {
+      const options = { isShop, waitForShop: signal.pendingShop, waitForReviews };
+      signal = await this.waitForState(page, options, Math.min(timeout, 1_500));
+    }
+    const current = new URL(page.url());
+    return { ...signal, message: messages[signal.state], currentUrl: current.origin + current.pathname };
+  }
+
+  async navigate(page: Page, url: string, reviewLimit = 0): Promise<PageSignal["shop"]> {
+    const status = await this.open(page, url, reviewLimit);
+    if (status.state === "unavailable") {
+      throw new Error(status.message);
+    }
     if (status.state === "login_required") {
       throw new LoginRequiredError(status.message);
     }
     if (status.state === "verification_required") {
       throw new VerificationRequiredError(status.message);
     }
+    return status.shop;
   }
 
   async checkStatus(): Promise<SessionStatus> {
     let page: Page | undefined;
     try {
       page = await this.newPage();
-      await page.goto(SESSION_CHECK_URL, { waitUntil: "domcontentloaded" });
-      return await this.statusForPage(page);
+      return await this.open(page, SESSION_CHECK_URL);
     } catch (error) {
       return {
         state: "unavailable",
@@ -135,14 +234,6 @@ export class BrowserSession {
     } finally {
       await page?.close().catch(() => undefined);
     }
-  }
-
-  private async statusForPage(page: Page): Promise<SessionStatus> {
-    const [title, bodyText] = await Promise.all([
-      page.title().catch(() => ""),
-      page.locator("body").innerText({ timeout: 2_000 }).catch(() => ""),
-    ]);
-    return pageStatus(page.url(), title, bodyText.slice(0, 5_000));
   }
 
   async close(): Promise<void> {

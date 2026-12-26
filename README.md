@@ -24,6 +24,14 @@ MCP 客户端使用 stdio 连接，提供三个工具：
 - `get_place_details`：按店铺 ID 或搜索结果里的 URL 获取店铺信息及精选评论。
 - `check_session`：检查浏览器是否可用、是否需要登录或安全验证。
 
+## 店铺详情与验证
+
+`get_place_details` 优先从浏览器中的 `window.__xhrCache__` 读取 `shop.bin` 店铺数据，包括页面加载后才写入的内容。处理静态 HTML 时，解析器只解码内嵌的 JSON，不执行脚本。缺少的字段会尝试从 JSON-LD 或页面内容补全。缓存来源由 [Mozzie-my 在上游 PR #1](https://github.com/qianwj/dp-mcp/pull/1) 中提出。
+
+- `rating` 表示店铺综合评分，`scores` 保存口味、环境、服务等分项。缺少综合评分时不会用口味分或单条评论的星级代替。
+- `reviewCount` 是页面提供的评价总数。`reviews` 只包含详情页中可读的评论正文，可能为空。传入 `reviewLimit: 0` 可跳过等待评论加载。
+- 遇到登录或安全验证时，请运行 `npm run login` 在本地浏览器中完成操作。`check_session` 返回 `unavailable` 表示未能确认页面就绪。
+
 ## MCP 客户端配置
 
 把下面的命令配置到支持 stdio MCP 的客户端，路径替换成仓库的绝对路径：
@@ -74,4 +82,6 @@ npm run check
 npm run build
 ```
 
-页面结构或安全策略变化时，服务会返回明确的解析/验证错误。请降低调用频率，并遵守大众点评的服务条款、robots 规则和适用法律。
+`npm test` 包含解析单元测试和浏览器离线测试。浏览器测试会在临时环境中拦截页面请求，使用本地测试数据，无需登录。未检测到 Chrome、Edge 或 Chromium 时会跳过浏览器测试。
+
+请降低调用频率，并遵守大众点评的服务条款、robots 规则和适用法律。

@@ -1,11 +1,22 @@
 import { load, type CheerioAPI } from "cheerio";
+import { markers, verificationMessage, VerificationRequiredError } from "./page-state.js";
 import type { PlaceDetails, Review, SearchResult } from "./types.js";
 
 const DIANPING_ORIGIN = "https://www.dianping.com";
 
-function clean(value: string | undefined): string | undefined {
-  const normalized = value?.replace(/\s+/g, " ").trim();
-  return normalized || undefined;
+function clean(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value !== "string") return undefined;
+  return value.replace(/\s+/g, " ").trim() || undefined;
+}
+
+function shopName(value: unknown): string | undefined {
+  const name = typeof value === "string" ? clean(value) : undefined;
+  return name && !markers.placeholder.test(name) ? name : undefined;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
 function absoluteUrl(value: string | undefined): string | undefined {
@@ -29,7 +40,7 @@ export function shopIdFromUrl(url: string): string | undefined {
   }
 }
 
-function parseScores(values: string[]): Record<string, string> | undefined {
+function parseScores(values: unknown[]): Record<string, string> | undefined {
   const scores: Record<string, string> = {};
   for (const value of values) {
     const match = clean(value)?.match(/^([^：:]+)[：:]\s*(.+)$/);
@@ -81,6 +92,10 @@ function schemaType(object: Record<string, unknown>): string[] {
   return Array.isArray(value) ? value.map(String) : value ? [String(value)] : [];
 }
 
+function isBusinessSchema(object: Record<string, unknown>): boolean {
+  return schemaType(object).some((type) => markers.businessTypes.includes(type));
+}
+
 function schemaAddress(value: unknown): string | undefined {
   if (typeof value === "string") {
     return clean(value);
@@ -100,20 +115,17 @@ function schemaAddress(value: unknown): string | undefined {
 function resultsFromJsonLd($: CheerioAPI): SearchResult[] {
   const results: SearchResult[] = [];
   for (const object of jsonLdObjects($)) {
-    const types = schemaType(object);
-    if (!types.some((type) => ["LocalBusiness", "Restaurant", "Store", "FoodEstablishment"].includes(type))) {
+    if (!isBusinessSchema(object)) {
       continue;
     }
 
-    const name = clean(typeof object.name === "string" ? object.name : undefined);
+    const name = shopName(object.name);
     const url = absoluteUrl(typeof object.url === "string" ? object.url : undefined);
     if (!name || !url) {
       continue;
     }
 
-    const aggregate = object.aggregateRating && typeof object.aggregateRating === "object"
-      ? object.aggregateRating as Record<string, unknown>
-      : undefined;
+    const aggregate = record(object.aggregateRating);
     const image = Array.isArray(object.image) ? object.image[0] : object.image;
     results.push({
       id: shopIdFromUrl(url),
@@ -132,14 +144,14 @@ export function parseSearchResults(html: string, limit: number): SearchResult[] 
   const $ = load(html);
   const results: SearchResult[] = [];
 
-  $("#shop-all-list li, .shop-list li").each((_, element) => {
+  $(markers.searchItems).each((_, element) => {
     if (results.length >= limit) {
       return false;
     }
 
     const item = $(element);
-    const name = clean(item.find(".tit h4, h4, [data-testid='shop-name']").first().text());
-    const url = absoluteUrl(item.find(".tit a, a[data-click-name='shop_title_click'], a[href*='/shop/']").first().attr("href"));
+    const name = shopName(item.find(markers.searchName).first().text());
+    const url = absoluteUrl(item.find(markers.searchLink).first().attr("href"));
     if (!name || !url) {
       return;
     }
@@ -164,6 +176,10 @@ export function parseSearchResults(html: string, limit: number): SearchResult[] 
     });
   });
 
+  // Recommendation metadata can remain on a page that explicitly reports no matches.
+  if (!results.length && $(markers.emptyResults).toArray().some((node) =>
+    markers.emptyMessage.test($(node).text().replace(/\s+/g, "")))) return [];
+
   const combined = [...results, ...resultsFromJsonLd($)];
   const deduplicated = new Map<string, SearchResult>();
   for (const result of combined) {
@@ -176,20 +192,19 @@ export function parseSearchResults(html: string, limit: number): SearchResult[] 
 }
 
 function findBusinessSchema($: CheerioAPI): Record<string, unknown> | undefined {
-  return jsonLdObjects($).find((object) => schemaType(object).some((type) =>
-    ["LocalBusiness", "Restaurant", "Store", "FoodEstablishment"].includes(type),
-  ));
+  const businesses = jsonLdObjects($).filter(isBusinessSchema);
+  return businesses.find((item) => shopName(item.name)) ?? businesses[0];
 }
 
 function parseReviews($: CheerioAPI, limit: number): Review[] {
   const reviews: Review[] = [];
-  $(".reviews-items > ul > li, .reviews-items > li, .review-list > ul > li, [itemprop='review']").each((_, element) => {
+  $(markers.reviewItems).each((_, element) => {
     if (reviews.length >= limit) {
       return false;
     }
 
     const item = $(element);
-    const content = clean(item.find(".review-words, .main-review .review-words, [itemprop='reviewBody']").first().text());
+    const content = clean(item.find(markers.reviewBody).first().text());
     if (!content) {
       return;
     }
@@ -203,36 +218,122 @@ function parseReviews($: CheerioAPI, limit: number): Review[] {
   return reviews;
 }
 
-export function parsePlaceDetails(html: string, sourceUrl: string, reviewLimit: number): PlaceDetails {
-  const $ = load(html);
-  const schema = findBusinessSchema($);
-  const aggregate = schema?.aggregateRating && typeof schema.aggregateRating === "object"
-    ? schema.aggregateRating as Record<string, unknown>
-    : undefined;
-  const schemaImage = Array.isArray(schema?.image) ? schema.image[0] : schema?.image;
-  const scoreValues = $(".comment_score .item, .brief-info .item").toArray().map((node) => $(node).text());
-  const name = clean(typeof schema?.name === "string" ? schema.name : undefined)
-    || clean($("h1.shop-name, h1").first().text());
+// Only decode the assigned JSON object. A script may contain other statements.
+function readCache(script: string): Record<string, unknown> | undefined {
+  const assignment = /(?:^|;)\s*window\s*\.\s*__xhrCache__\s*=\s*(?=\{)/m.exec(script);
+  if (!assignment) return undefined;
+  const start = assignment.index + assignment[0].length;
+  let depth = 0;
+  let quoted = false;
+  for (let i = start; i < script.length; i++) {
+    const char = script[i];
+    if (quoted && char === "\\") {
+      i++;
+    } else if (char === '"') {
+      quoted = !quoted;
+    } else if (!quoted && char === "{") {
+      depth++;
+    } else if (!quoted && char === "}" && --depth === 0) {
+      try {
+        return record(JSON.parse(script.slice(start, i + 1)));
+      } catch {
+        return undefined;
+      }
+    }
+  }
+}
 
+function cachedShopBin($: CheerioAPI): Record<string, unknown> | undefined {
+  let partial: Record<string, unknown> | undefined;
+  for (const element of $("script").toArray()) {
+    const script = $(element).text();
+    if (!script.includes("__xhrCache__")) continue;
+    for (const [key, value] of Object.entries(readCache(script) ?? {})) {
+      if (!markers.shopCacheKey.test(key)) continue;
+      const response = record(value);
+      if (response?.statusCode != null && response.statusCode !== 200) continue;
+      const data = record(response?.data);
+      if (!data) continue;
+      if (shopName(data.name)) return data;
+      if (!partial && Object.keys(data).length) partial = data;
+    }
+  }
+  return partial;
+}
+
+function businessHours(shop: Record<string, unknown>): string | undefined {
+  const hours = clean(record(shop.bizStatusTime)?.bizTime);
+  if (hours) return hours;
+
+  const extras = record(shop.shopExtraInfo)?.shopExtraInfos;
+  if (!Array.isArray(extras)) return undefined;
+  for (const entry of extras) {
+    const info = record(entry);
+    const label = clean(info?.title ?? info?.name ?? info?.label ?? info?.key);
+    if (label && /^营业时间[：:]?$/.test(label)) return clean(info?.value);
+  }
+}
+
+function overallRating(value: unknown): string | undefined {
+  // scoreText can also be a list of sub-scores, e.g. "口味:4.5 环境:4.6".
+  const match = clean(value)?.match(/^(?:综合评分[：:]?\s*)?(\d(?:\.\d+)?)\s*分?$/);
+  return match && Number(match[1]) <= 5 ? match[1] : undefined;
+}
+
+export function parsePlaceDetails(
+  html: string, sourceUrl: string, reviewLimit: number, liveShop?: Record<string, unknown>,
+): PlaceDetails {
+  const $ = load(html);
+
+  const shop = liveShop ?? cachedShopBin($) ?? {};
+  const schema = findBusinessSchema($);
+  const heading = $("h1").first().text().trim();
+  const name = shopName(shop.name) ?? shopName(schema?.name)
+    ?? shopName($(".shop-name").first().text()) ?? shopName(heading);
+  const first = $("body").contents().first();
+  const hasPrompt = (first[0]?.type === "text" && markers.verificationPrompt.test(first.text()))
+    || $(markers.notice).toArray().some((node) => {
+      const notice = $(node);
+      return markers.verificationPrompt.test(notice.text())
+        && !notice.closest(markers.reviewArea).length && !notice.find(markers.reviewArea).length;
+    });
+  // Ignore unrelated verification links in scripts and reviews.
+  const redirect = !name && /\blocation\s*(?:\.\s*(?:href\s*=|(?:assign|replace)\s*\()|=)\s*["'](?:https?:)?\/\/verify\.meituan\.com(?:\/|["'])/i.test(html);
+  if (markers.verificationTitle.test($("title").text()) || markers.verificationTitle.test(heading)
+      || hasPrompt || $(markers.verificationSelector).length || redirect) {
+    throw new VerificationRequiredError(verificationMessage);
+  }
   if (!name) {
     throw new Error("页面中未找到店铺信息，点评页面结构可能已经变化");
   }
+
+  const aggregate = record(schema?.aggregateRating);
+  const schemaImage = Array.isArray(schema?.image) ? schema.image[0] : schema?.image;
+  const phones = Array.isArray(shop.phoneNos) ? shop.phoneNos.map(clean).filter(Boolean).join(" / ") : undefined;
+  const price = clean(shop.avgPrice);
+  const scoreValues = $(".comment_score .item, .brief-info .item").toArray().map((node) => $(node).text());
+  if (Array.isArray(shop.scoreTextList)) scoreValues.push(...shop.scoreTextList);
+  const scores = parseScores(scoreValues);
+  const rating = overallRating(shop.scoreText) ?? overallRating(scores?.综合评分) ?? overallRating(aggregate?.ratingValue)
+    ?? clean($("[class*='rank-stars']").filter((_, el) => !$(el).closest(markers.reviewItems).length).first().attr("title"));
 
   return {
     id: shopIdFromUrl(sourceUrl),
     name,
     url: sourceUrl,
-    imageUrl: absoluteUrl(typeof schemaImage === "string" ? schemaImage : $(".photos-container img, .shop-img img").first().attr("src")),
-    category: clean($(".breadcrumb a").last().text()),
-    address: schemaAddress(schema?.address) || clean($(".expand-info.address .item, .shop-addr, [itemprop='street-address']").first().text()),
-    phone: clean(typeof schema?.telephone === "string" ? schema.telephone : undefined)
-      || clean($(".expand-info.tel .item, .shopinfor .tel, [itemprop='telephone']").first().text()),
-    openingHours: clean($(".business-info .info-name:contains('营业时间')").parent().text())
-      || clean($("[itemprop='openingHours']").first().text()),
-    rating: aggregate?.ratingValue ? String(aggregate.ratingValue) : clean($("[class*='rank-stars']").first().attr("title")),
-    reviewCount: aggregate?.reviewCount ? String(aggregate.reviewCount) : clean($("#reviewCount, .review-count").first().text()),
-    averagePrice: clean($("#avgPriceTitle, .average").first().text()),
-    scores: parseScores(scoreValues),
+    imageUrl: absoluteUrl(clean(shop.defaultPic)) ?? absoluteUrl(clean(schemaImage))
+      ?? absoluteUrl($(".photos-container img, .shop-img img").first().attr("src")),
+    category: clean(shop.categoryName) ?? clean($(".breadcrumb a").last().text()),
+    address: clean(shop.address) ?? schemaAddress(schema?.address)
+      ?? clean($(".expand-info.address .item, .shop-addr, [itemprop='street-address']").first().text()),
+    phone: clean(phones) ?? clean(schema?.telephone)
+      ?? clean($(".expand-info.tel .item, .shopinfor .tel, [itemprop='telephone']").first().text()),
+    openingHours: businessHours(shop) ?? clean($(".business-info .info-name:contains('营业时间')").parent().text())
+      ?? clean($("[itemprop='openingHours']").first().text()),
+    rating,
+    reviewCount: clean(shop.voteTotal) ?? clean(aggregate?.reviewCount) ?? clean($("#reviewCount, .review-count").first().text()),
+    averagePrice: clean(shop.priceText) ?? (price ? `¥${price}/人` : clean($("#avgPriceTitle, .average").first().text())),
+    scores,
     reviews: parseReviews($, reviewLimit),
     fetchedAt: new Date().toISOString(),
   };
